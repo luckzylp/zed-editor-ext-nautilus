@@ -1,0 +1,4 @@
+- [x] Task 1: Environment Preparation
+- [x] Task 2: Implement C Extension
+- [x] Task 3: Create Makefile
+- [x] Task 4: Deployment and Verification

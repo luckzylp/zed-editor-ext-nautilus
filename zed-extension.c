@@ -30,7 +30,8 @@ G_DEFINE_DYNAMIC_TYPE_EXTENDED (ZedExtension, zed_extension, G_TYPE_OBJECT, 0,
  * Iterates through selected files and launches Zed.
  */
 static void
-on_open_in_zed_activated (GSimpleAction *action, GVariant *parameter, gpointer user_data)
+on_open_in_zed_activated (NautilusMenuItem *item,
+                          gpointer          user_data)
 {
     GList *files = (GList *)user_data;
     GString *cmd = g_string_new ("zed");

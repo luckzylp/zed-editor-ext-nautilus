@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS = -Wall -shared -fPIC `pkg-config --cflags libnautilus-extension-4 glib-2.0 gio-2.0`
 LIBS = `pkg-config --libs libnautilus-extension-4 glib-2.0 gio-2.0`
 TARGET = zed-editor-ext-nautilus.so
-INSTALL_DIR = $(HOME)/.local/share/nautilus/extensions-4
+INSTALL_DIR = /usr/lib/x86_64-linux-gnu/nautilus/extensions-4/
 
 all: $(TARGET)
 

@@ -2,20 +2,22 @@
  * Zed Nautilus Extension
  * ======================
  *
- * A Nautilus file manager extension that adds "Open with Zed" context menu
- * items for files and directories. This allows users to quickly open selected
- * items in the Zed editor directly from Nautilus.
+ * A Nautilus file manager extension that adds "Open with Zed" context menu entries
+ * for selected files and folders. Designed and optimized for Debian 13 with GNOME 47+.
+ *
+ * Key Features:
+ *   - Dynamically detects installed Zed editions (Stable and/or Preview)
+ *   - Supports running both Zed Stable and Zed Preview simultaneously when both are installed
+ *   - Uses GAppInfo for proper desktop application integration
+ *   - Follows Nautilus extension GObject-based type system with GTypeModule registration
  *
  * Build Requirements:
- *   - nautilus-extensions >= 3.0 (NautilusMenuProvider interface)
- *   - gio/Gio.h, glib-object.h (GLib/GObject type system)
+ *   - GTK+ 3.0 (gio, glib-object)
+ *   - nautilus-extension (libnautilus-extension-dev on Debian/Ubuntu)
  *
  * Installation:
- *   Compile: gcc $(pkg-config --cflags --libs nautilus-extension glib-2.0 gio-2.0) -shared -o zed-editor-ext-nautilus.so zed-extension.c
- *   Copy: cp zed-editor-ext-nautilus.so ~/.local/share/nautilus-python/extensions/
- *   Restart Nautilus: nautilus -q && nautilus &
- *
- * API Level: GObject + NautilusMenuProvider interface (GTypeModule-based)
+ *   Compile: gcc -shared -fPIC -Wall $(pkg-config --cflags --libs gio-2.0 glib-2.0 nautilus-extension) -o zed-editor-ext-nautilus.so
+ *   Install to: ~/.local/share/nautilus-python/extensions/ or /usr/lib/nautilus/extensions-4/
  */
 
 #include <gio/gio.h>
@@ -23,45 +25,46 @@
 #include <nautilus-extension.h>
 
 /**
- * Type declaration macro for compile-time type checking.
- * Allows G_TYPE_CHECK_INSTANCE_CAST() and similar macros to work with ZedExtension.
+ * Type registration macro that expands to the get_type() function declaration.
+ * ZED_TYPE_EXTENSION is used throughout to reference this extension's GType.
  */
 #define ZED_TYPE_EXTENSION (zed_extension_get_type())
 
 /**
  * ZedExtension instance structure.
- * Each instance represents a unique instantiation of this extension.
- * Since Nautilus extensions are typically singleton, only one instance exists.
+ * Follows the GObject pattern: embeds GObject as the first member.
+ * Instance data is minimal since most state is passed via signal callbacks.
  */
 typedef struct {
-  GObject parent;  /**< Parent instance (GObject base) */
+  GObject parent;
 } ZedExtension;
 
 /**
- * ZedExtension class structure.
- * Contains only parent class reference since this extension stores no class-level data.
- * All state is carried per-instance or obtained from NautilusMenuItem parameters.
+ * ZedExtensionClass class structure.
+ * Follows the GObject pattern: embeds GObjectClass as the first member.
+ * No class data is needed since we only implement the NautilusMenuProvider interface.
  */
 typedef struct {
-  GObjectClass parent_class;  /**< Parent class (GObjectClass base) */
+  GObjectClass parent_class;
 } ZedExtensionClass;
 
 /**
- * Interface initialization stub for NautilusMenuProvider.
- * Called by G_DEFINE_DYNAMIC_TYPE_EXTENDED to wire up the interface vtable.
- * Implementation is provided separately to allow C-level interface patching.
+ * Forward declaration of the interface initialization function.
+ * This function is called by G_DEFINE_DYNAMIC_TYPE_EXTENDED below to register
+ * the NautilusMenuProvider interface vtable with our implementation.
  */
 static void
 zed_extension_menu_provider_iface_init(NautilusMenuProviderInterface *iface);
 
 /**
- * G_DEFINE_DYNAMIC_TYPE_EXTENDED macro expansion:
- *   - Registers ZedExtension as a dynamic GType at runtime
- *   - Implements NautilusMenuProvider interface via zed_extension_menu_provider_iface_init
- *   - Creates proper casting macros (ZED_EXTENSION(), ZED_IS_EXTENSION(), etc.)
+ * Macro that generates all the boilerplate for a dynamically registerable GObject type:
+ *   - zed_extension_get_type() function declaration
+ *   - ZedExtension and ZedExtensionClass structure definitions
+ *   - Parent class reference in the class structure (parent_class field)
  *
- * Dynamic registration is required because Nautilus loads extensions via GModule,
- * requiring types to be registered on demand rather than at link time.
+ * G_IMPLEMENT_INTERFACE_DYNAMIC registers NautilusMenuProvider as an implemented
+ * interface, calling zed_extension_menu_provider_iface_init() at class init time
+ * to populate the interface vtable with our callbacks.
  */
 G_DEFINE_DYNAMIC_TYPE_EXTENDED(
     ZedExtension, zed_extension, G_TYPE_OBJECT, 0,
@@ -69,243 +72,279 @@ G_DEFINE_DYNAMIC_TYPE_EXTENDED(
                                   zed_extension_menu_provider_iface_init))
 
 /**
- * Frees the file list copied for menu item activation.
+ * Destructor callback for the file list passed to menu item activation signals.
  *
- * Called as a GClosure notify when the menu item is destroyed or the signal
- * handler disconnects. Ensures no memory leaks from the deep-copied file list.
+ * This function serves as a GClosureNotify callback for the g_signal_connect_data()
+ * call in zed_get_file_items(). When the signal connection is destroyed (either when
+ * the menu item is freed or the signal is disconnected), this function is invoked
+ * to properly release the deep-copied file list.
  *
- * @param data  Pointer to the GList containing NautilusFileInfo references
- * @param closure Unused (passed by GSignal system)
+ * @param data    The GList* of NautilusFileInfo* items to free (owned by signal)
+ * @param closure Unused - the GClosure that was destroyed
  */
 static void free_files(gpointer data, GClosure *closure) {
   g_list_free_full(data, g_object_unref);
 }
 
 /**
- * Locates the Zed application in the system's application registry.
- *
- * Searches g_app_info_get_all() for an application matching "zed" in either:
- *   - Application ID (e.g., "org.zedindustries.Zed.desktop")
- *   - Display name (e.g., "Zed")
- *
- * @return GAppInfo reference to Zed, or NULL if not found. Caller owns the
- *         returned reference (caller must call g_object_unref()).
+ * Enum representing which Zed edition to search for.
+ * Uses bitmask values to allow flexible version matching:
+ *   - ZED_VERSION_STABLE: matches only stable (non-preview) Zed builds
+ *   - ZED_VERSION_PREVIEW: matches only Zed Preview editions
+ * The bitmask design allows future extension to search for "any Zed" if needed.
  */
-static GAppInfo *find_zed(void) {
+typedef enum {
+  ZED_VERSION_NONE = 0,
+  ZED_VERSION_STABLE = 1 << 0,  /**< Match Zed Stable (non-preview builds) */
+  ZED_VERSION_PREVIEW = 1 << 1  /**< Match Zed Preview (preview/beta builds) */
+} ZedVersion;
+
+/**
+ * Finds an installed Zed application matching the specified version criteria.
+ *
+ * Searches the system's application database (via GAppInfo) for Zed installations.
+ * Matching is performed by examining both the application ID and display name,
+ * converted to lowercase for case-insensitive comparison. The presence of "preview"
+ * in either string distinguishes Preview from Stable builds.
+ *
+ * @param target_version  Bitmask specifying which version to search for
+ *                        (ZED_VERSION_STABLE or ZED_VERSION_PREVIEW)
+ * @return                A new GAppInfo reference for the matching Zed edition,
+ *                        or NULL if no matching installation is found.
+ *                        Caller owns a reference and must call g_object_unref().
+ */
+static GAppInfo *find_zed_by_version(ZedVersion target_version) {
   GList *apps = g_app_info_get_all();
+  GAppInfo *matched_app = NULL;
 
   for (GList *l = apps; l; l = l->next) {
-
     GAppInfo *app = G_APP_INFO(l->data);
-
-    /** Retrieve application identifier from desktop entry file (e.g., "org.zedindustries.Zed") */
     const char *id = g_app_info_get_id(app);
-
-    /** Retrieve human-readable application name from desktop entry file */
     const char *name = g_app_info_get_name(app);
 
-    /**
-     * Match strategy:
-     *   1. Check if 'id' contains "zed" substring (case-sensitive search via glib)
-     *   2. Fallback to exact name match "Zed" for display-name-based detection
-     *
-     * Using g_strrstr() handles partial IDs like "zed-beta" gracefully.
-     * g_strcmp0() handles NULL safely (both NULLs are considered equal, which
-     * would only happen if the desktop file is malformed).
-     */
-    if ((id && g_strrstr(id, "zed")) ||
+    if (!id && !name)
+      continue;
 
-        (name && g_strcmp0(name, "Zed") == 0)) {
-      g_object_ref(app);  /**< Acquire owning reference before returning */
+    /* Convert to lowercase for case-insensitive substring matching.
+     * g_utf8_strdown creates a newly-allocated string; must be freed. */
+    gchar *id_lower = id ? g_utf8_strdown(id, -1) : NULL;
+    gchar *name_lower = name ? g_utf8_strdown(name, -1) : NULL;
 
-      g_list_free_full(apps, g_object_unref);  /**< Release app list (non-owning loop variable) */
+    /* Check if this application is "Zed" by checking ID or name for "zed" substring */
+    gboolean is_zed = (id_lower && g_strrstr(id_lower, "zed")) ||
+                      (name_lower && g_strrstr(name_lower, "zed"));
 
-      return app;
+    /* Distinguish Preview variant by looking for "preview" in ID or name */
+    gboolean is_preview = (id_lower && g_strrstr(id_lower, "preview")) ||
+                          (name_lower && g_strrstr(name_lower, "preview"));
+
+    g_free(id_lower);
+    g_free(name_lower);
+
+    if (is_zed) {
+      /* Match based on target version and detected preview status.
+       * Both conditions must align: user wants PREVIEW and we found PREVIEW,
+       * or user wants STABLE and we found a non-preview build. */
+      if (target_version == ZED_VERSION_PREVIEW && is_preview) {
+        matched_app = g_object_ref(app);
+        break;
+      } else if (target_version == ZED_VERSION_STABLE && !is_preview) {
+        matched_app = g_object_ref(app);
+        break;
+      }
     }
   }
 
-  g_list_free_full(apps, g_object_unref);  /**< Release app list on search failure */
-
-  return NULL;
+  g_list_free_full(apps, g_object_unref);
+  return matched_app;
 }
 
 /**
- * Signal handler for the "activate" signal on the Nautilus menu item.
- * Called when the user clicks "Open with Zed" in the context menu.
+ * Generic activation callback for Zed menu items.
  *
- * Iterates over the selected files, converts each NautilusFileInfo to a GFile,
- * and launches Zed with all files as arguments via GAppInfo.launch().
+ * Called when the user clicks an "Open with Zed" menu item. Retrieves the bound
+ * GAppInfo from the menu item's object data (set during menu construction in
+ * zed_get_file_items()) and launches Zed with the selected files as arguments.
  *
- * @param item     The NautilusMenuItem that was activated (unused)
- * @param user_data Pointer to the deep-copied GList of NautilusFileInfo objects
+ * The GAppInfo is bound to the menu item via g_object_set_data_full() with this
+ * callback as the destroy handler, ensuring proper reference management when the
+ * menu item is destroyed.
+ *
+ * @param item      The NautilusMenuItem that was activated
+ * @param user_data The GList* of NautilusFileInfo* for selected files (owned by signal)
  */
-static void open_with_zed(NautilusMenuItem *item, gpointer user_data) {
-  GAppInfo *app = find_zed();
+static void open_with_zed_generic(NautilusMenuItem *item, gpointer user_data) {
+  GList *selected = user_data;
+
+  /* Retrieve the GAppInfo instance bound to this specific menu item.
+   * This binding allows a single callback to handle both Stable and Preview
+   * without separate callbacks or global state. The "zed-app-info" key is
+   * set during menu item construction in zed_get_file_items(). */
+  GAppInfo *app = g_object_get_data(G_OBJECT(item), "zed-app-info");
 
   if (!app) {
-    /** Warn user if Zed is not installed (no notification API in Nautilus extension) */
-    g_warning("Zed not installed");
-
+    g_warning("Zed application info not found on menu item");
     return;
   }
 
-  GList *selected = user_data;
-
-  /** Convert each selected file's URI to a GFile for app launch */
+  /* Convert selected files to GFile objects for g_app_info_launch().
+   * Each NautilusFileInfo URI is converted to a new GFile instance.
+   * Memory ownership: URI string freed via g_free(), GFile via g_object_unref(). */
   GList *launch = NULL;
-
   for (GList *l = selected; l; l = l->next) {
     NautilusFileInfo *f = NAUTILUS_FILE_INFO(l->data);
-
-    /** Get URI string (owned by NautilusFileInfo, must not be freed) */
     char *uri = nautilus_file_info_get_uri(f);
-
     if (!uri)
-      continue;  /**< Skip files with no URI (e.g., special:// locations) */
+      continue;
 
-    /** g_file_new_for_uri() creates an unowned GFile reference; GList owns the copy */
     launch = g_list_append(launch, g_file_new_for_uri(uri));
-
-    g_free(uri);  /**< Free URI string (owned by NautilusFileInfo) */
+    g_free(uri);
   }
 
-  /**
-   * Launch Zed with the constructed file list.
-   * GAppInfo.launch() handles:
-   *   - Application activation via D-Bus (single-instance if Zed supports it)
-   *   - File opening in existing instance or new window
-   *   - Error reporting (permissions, file not found, etc.)
-   */
   GError *error = NULL;
-
   if (!g_app_info_launch(app, launch, NULL, &error)) {
-    g_warning("launch failed: %s", error->message);
-
+    g_warning("Launch failed: %s", error->message);
     g_error_free(error);
   }
 
-  g_list_free_full(launch, g_object_unref);  /**< Free GList and unref each GFile */
-
-  g_object_unref(app);  /**< Release reference acquired in find_zed() */
+  g_list_free_full(launch, g_object_unref);
 }
 
 /**
- * Returns menu items to be displayed in the Nautilus context menu.
+ * Constructs the list of menu items to display in the Nautilus context menu.
  *
- * Called by Nautilus when the user right-clicks on files. This function
- * creates a single menu item "Open with Zed" and attaches the file list
- * to its activation signal.
+ * This function is the main entry point for the NautilusMenuProvider interface.
+ * Called by Nautilus whenever the user right-clicks on files in the file manager.
  *
- * @param provider Unused (the instance is implicit via GObject casting)
- * @param files    GList of NautilusFileInfo objects representing selected items
- * @return GList containing the constructed NautilusMenuItem (caller owns the list)
+ * Dynamically detects which Zed editions are installed and creates appropriate
+ * menu items. If both Stable and Preview are installed, both entries appear,
+ * allowing the user to choose which edition to use.
+ *
+ * @param provider The NautilusMenuProvider instance (ZedExtension*)
+ * @param files    GList of NautilusFileInfo* for the selected files/folders
+ * @return         GList of NautilusMenuItem* to display, or NULL if no Zed installed
  */
 static GList *zed_get_file_items(NautilusMenuProvider *provider, GList *files) {
   if (!files)
-    return NULL;  /**< No selection = no menu items */
+    return NULL;
 
-  /**
-   * Construct the menu item:
-   *   - Unique ID: "zed::open" (namespace prefix prevents collisions)
-   *   - Label: "Open with Zed" (user-visible)
-   *   - Tooltip: "Open selection in Zed"
-   *   - Icon: NULL (uses application icon if available)
-   */
-  NautilusMenuItem *item = nautilus_menu_item_new(
-      "zed::open", "Open with Zed", "Open selection in Zed", NULL);
+  GList *menu_items = NULL;
 
-  /**
-   * Deep-copy the file list for the signal handler.
-   * This is required because:
-   *   1. Nautilus may reuse the files list for multiple extension calls
-   *   2. The signal handler needs to outlive this function call
-   *   3. g_object_ref() increments reference count for each NautilusFileInfo
-   */
-  GList *copy = g_list_copy_deep(files, (GCopyFunc)g_object_ref, NULL);
+  /* Probe for both Zed editions that may be installed on the system.
+   * Each function returns a new GAppInfo reference (or NULL if not found).
+   * These references are transferred to menu items via g_object_set_data_full(). */
+  GAppInfo *stable_app = find_zed_by_version(ZED_VERSION_STABLE);
+  GAppInfo *preview_app = find_zed_by_version(ZED_VERSION_PREVIEW);
 
-  /**
-   * Connect the "activate" signal:
-   *   - Handler: open_with_zed
-   *   - User data: deep-copied file list
-   *   - Destroy notify: free_files (frees the copy when signal disconnects)
-   *
-   * G_CALLBACK() casts the C function pointer to GCallback for the signal system.
-   * GConnectFlags: 0 = default (after normal signal emission)
-   */
-  g_signal_connect_data(item, "activate", G_CALLBACK(open_with_zed), copy,
-                        free_files, 0);
+  /* If neither edition is installed, contribute no menu items.
+   * Nautilus will simply not show our extension's entries. */
+  if (!stable_app && !preview_app)
+    return NULL;
 
-  return g_list_append(NULL, item);  /**< Wrap item in a GList (NautilusMenuProvider API contract) */
+  /* Create menu item for Zed Stable */
+  if (stable_app) {
+    NautilusMenuItem *item =
+        nautilus_menu_item_new("zed::open_stable", "Open with Zed",
+                               "Open selection in Zed Stable", NULL);
+
+    /* Bind the GAppInfo to this menu item using object data.
+     * g_object_set_data_full() takes ownership of one reference and will call
+     * g_object_unref() when the menu item is destroyed. This avoids global
+     * state and allows the single open_with_zed_generic callback to handle
+     * both Stable and Preview menu items correctly. */
+    g_object_set_data_full(G_OBJECT(item), "zed-app-info", stable_app,
+                           g_object_unref);
+
+    /* Deep-copy the file list for the signal callback.
+     * The original 'files' list is owned by Nautilus and must not be modified.
+     * free_files() will be called on this copy when the signal disconnects. */
+    GList *copy = g_list_copy_deep(files, (GCopyFunc)g_object_ref, NULL);
+    g_signal_connect_data(item, "activate", G_CALLBACK(open_with_zed_generic),
+                          copy, free_files, 0);
+    menu_items = g_list_append(menu_items, item);
+  }
+
+  /* Create menu item for Zed Preview */
+  if (preview_app) {
+    NautilusMenuItem *item =
+        nautilus_menu_item_new("zed::open_preview", "Open with Zed Preview",
+                               "Open selection in Zed Preview", NULL);
+
+    /* Same binding pattern as Stable: AppInfo transferred with destroy notification.
+     * When the menu item is destroyed, g_object_unref will release our reference. */
+    g_object_set_data_full(G_OBJECT(item), "zed-app-info", preview_app,
+                           g_object_unref);
+
+    GList *copy = g_list_copy_deep(files, (GCopyFunc)g_object_ref, NULL);
+    g_signal_connect_data(item, "activate", G_CALLBACK(open_with_zed_generic),
+                          copy, free_files, 0);
+    menu_items = g_list_append(menu_items, item);
+  }
+
+  return menu_items;
 }
 
 /**
- * Wires up the NautilusMenuProvider interface vtable.
+ * Initializes the NautilusMenuProvider interface vtable for ZedExtension.
  *
- * Called during G_DEFINE_DYNAMIC_TYPE_EXTENDED initialization to patch
- * the interface's method pointers. This allows Nautilus to call our
- * zed_get_file_items() when building context menus.
+ * Called by G_DEFINE_DYNAMIC_TYPE_EXTENDED during class initialization.
+ * Populates the NautilusMenuProviderInterface struct with pointers to our
+ * implementation functions, making the extension's menu provider functionality
+ * available to Nautilus.
  *
- * @param iface Pointer to the NautilusMenuProviderInterface vtable to patch
+ * @param iface The interface struct to populate (provided by GObject type system)
  */
 static void
 zed_extension_menu_provider_iface_init(NautilusMenuProviderInterface *iface) {
-  iface->get_file_items = zed_get_file_items;  /**< Assign our implementation to the vtable slot */
+  iface->get_file_items = zed_get_file_items;
 }
 
-/** Instance initializer. Called after GObject is constructed. No-op for singleton. */
+/* Instance initializer - no instance-specific initialization needed for this extension */
 static void zed_extension_init(ZedExtension *self) {}
 
-/** Class initializer. Called once when the class is first referenced. No-op for data-less class. */
+/* Class initializer - no class-wide initialization needed for this extension */
 static void zed_extension_class_init(ZedExtensionClass *klass) {}
 
-/** Class finalizer. Called when the class is unloaded (extension unload). No-op. */
+/* Class finalizer - called when the class is unregistered (not used in this simple extension) */
 static void zed_extension_class_finalize(ZedExtensionClass *klass) {}
 
 /**
- * Extension entry point. Called by Nautilus when loading the extension module.
+ * Module initialization entry point.
  *
- * Registers the ZedExtension GType with Nautilus's type system, making it
- * available for instantiation and interface implementation.
+ * Called by Nautilus when the shared library is loaded. Registers the ZedExtension
+ * type with GTypeModule, making it available to the Nautilus type system.
+ * Must be explicitly exported as a C symbol since Nautilus loads this module
+ * dynamically via dlopen()/g_module_open().
  *
- * @param module The GTypeModule provided by Nautilus for dynamic type registration
- *
- * Nautilus calls this symbol specifically (not a generic entry point) via dlsym().
- * The symbol name "nautilus_module_initialize" is a Nautilus extension contract.
+ * @param module The GTypeModule instance provided by Nautilus for type registration
  */
 void nautilus_module_initialize(GTypeModule *module) {
   zed_extension_register_type(module);
 }
 
 /**
- * Returns the list of GType(s) provided by this extension module.
+ * Enumerates the GType instances provided by this extension module.
  *
- * Called by Nautilus after initialize to discover what types this module provides.
- * Nautilus uses this to know which interfaces to query on the extension.
+ * Called by Nautilus during module loading to discover what types this extension
+ * provides. Returns a static array containing our single extension type.
  *
- * @param types     Output: array of GType pointers (filled with &t[0])
- * @param num_types Output: number of types in the array (filled with 1)
- *
- * Static local storage (t[1]) is safe because:
- *   - Nautilus calls this exactly once per module load
- *   - The GType persists for the lifetime of the process (until module unload)
+ * @param types     Output: pointer to array of GType instances provided
+ * @param num_types Output: number of types in the returned array
  */
 void nautilus_module_list_types(const GType **types, int *num_types) {
   static GType t[1];
-
-  t[0] = ZED_TYPE_EXTENSION;  /**< Assign the registered GType */
-
-  *types = t;       /**< Pass pointer to static array */
-
-  *num_types = 1;   /**< Single type provided */
+  t[0] = ZED_TYPE_EXTENSION;
+  *types = t;
+  *num_types = 1;
 }
 
 /**
- * Extension shutdown hook. Called by Nautilus when unloading the extension.
+ * Module shutdown handler.
  *
- * Currently no-op because:
- *   - ZedExtension has no class-level resources to release
- *   - GTypeModule handles unregistering types automatically
- *
- * Kept for API completeness and potential future use (e.g., cleanup of caches).
+ * Called when Nautilus unloads the extension (e.g., on restart or when the
+ * extension is disabled). In this implementation, no cleanup is needed since:
+ *   - All GObject objects have proper reference counts managed via signal lifecycle
+ *   - No external resources are held between sessions
+ * This function exists to satisfy the Nautilus extension module API contract.
  */
 void nautilus_module_shutdown(void) {}

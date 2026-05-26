@@ -1,0 +1,114 @@
+#include <nautilus-extension.h>
+#include <glib-object.h>
+#include <gio/gio.h>
+#include <stdlib.h>
+
+/* Define the ZedExtension type */
+#define ZED_TYPE_EXTENSION (zed_extension_get_type())
+G_DECLARE_FINAL_TYPE (ZedExtension, zed_extension, ZED, EXTENSION, GObject)
+
+struct _ZedExtension {
+    GObject parent_instance;
+};
+
+/* Initialize the MenuProvider interface */
+static void zed_extension_menu_provider_iface_init (NautilusMenuProviderInterface *iface);
+
+/* Dynamic type registration */
+G_DEFINE_DYNAMIC_TYPE_EXTENDED (ZedExtension, zed_extension, G_TYPE_OBJECT, 0,
+                                G_IMPLEMENT_INTERFACE_DYNAMIC (NAUTILUS_TYPE_MENU_PROVIDER,
+                                                               zed_extension_menu_provider_iface_init))
+
+/**
+ * Callback function for the "Open in Zed" action.
+ * Iterates through selected files and launches Zed.
+ */
+static void
+on_open_in_zed_activated (GSimpleAction *action, GVariant *parameter, gpointer user_data)
+{
+    GList *files = (GList *)user_data;
+    GString *cmd = g_string_new("zed");
+
+    for (GList *l = files; l != NULL; l = l->next) {
+        NautilusFileInfo *file_info = NAUTILUS_FILE_INFO (l->data);
+        char *uri = nautilus_file_info_get_uri (file_info);
+        
+        /* Only handle local files */
+        if (g_str_has_prefix (uri, "file://")) {
+            char *path = g_filename_from_uri (uri, NULL, NULL);
+            if (path) {
+                /* Quote path for shell safety */
+                char *quoted_path = g_shell_quote (path);
+                g_string_append_printf (cmd, " %s", quoted_path);
+                g_free (quoted_path);
+                g_free (path);
+            }
+        }
+        g_free (uri);
+    }
+
+    /* Execute zed in background */
+    g_string_append (cmd, " &");
+    system (cmd->str);
+    g_string_free (cmd, TRUE);
+}
+
+/**
+ * Creates the menu item and binds it to a GAction.
+ */
+static GList *
+zed_extension_get_file_items (NautilusMenuProvider *provider,
+                              GList                *files)
+{
+    if (files == NULL) {
+        return NULL;
+    }
+
+    /* Create the menu item */
+    NautilusMenuItem *item = nautilus_menu_item_new ("ZedExtension::open_in_zed",
+                                                     "Open in Zed",
+                                                     "Open selected items in Zed editor",
+                                                     "zed-editor");
+
+    /* Create the action that will be triggered */
+    GSimpleAction *action = g_simple_action_new ("open-in-zed", NULL);
+    
+    /* Deep copy file list to pass to the callback */
+    GList *files_copy = g_list_copy_deep (files, (GCopyFunc)g_object_ref, NULL);
+    
+    /* Connect the activation signal */
+    g_signal_connect_data (action, "activate", G_CALLBACK (on_open_in_zed_activated), 
+                           files_copy, (GClosureNotify)g_list_free_full, 0);
+
+    /* Bind the action to the menu item */
+    nautilus_menu_item_set_action (item, G_ACTION (action));
+    g_object_unref (action);
+
+    return g_list_append (NULL, item);
+}
+
+static void
+zed_extension_menu_provider_iface_init (NautilusMenuProviderInterface *iface)
+{
+    iface->get_file_items = zed_extension_get_file_items;
+}
+
+static void zed_extension_init (ZedExtension *self) {}
+static void zed_extension_class_init (ZedExtensionClass *klass) {}
+static void zed_extension_class_finalize (ZedExtensionClass *klass) {}
+
+/**
+ * Entry point for Nautilus to initialize the module.
+ */
+void
+nautilus_module_initialize (GTypeModule *module)
+{
+    zed_extension_register_type (module);
+    nautilus_module_add_type (ZED_TYPE_EXTENSION);
+}
+
+/**
+ * Entry point for Nautilus to shutdown the module.
+ */
+void
+nautilus_module_shutdown (void) {}

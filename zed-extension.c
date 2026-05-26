@@ -1,7 +1,6 @@
 #include <nautilus-extension.h>
 #include <glib-object.h>
 #include <gio/gio.h>
-#include <stdlib.h>
 
 /* Define the ZedExtension type */
 #define ZED_TYPE_EXTENSION (zed_extension_get_type())
@@ -13,6 +12,13 @@ struct _ZedExtension {
 
 /* Initialize the MenuProvider interface */
 static void zed_extension_menu_provider_iface_init (NautilusMenuProviderInterface *iface);
+
+/* Helper to free the file list when the signal connection is destroyed */
+static void
+free_file_list (gpointer data, GClosure *closure)
+{
+    g_list_free_full ((GList *)data, g_object_unref);
+}
 
 /* Dynamic type registration */
 G_DEFINE_DYNAMIC_TYPE_EXTENDED (ZedExtension, zed_extension, G_TYPE_OBJECT, 0,
@@ -27,7 +33,8 @@ static void
 on_open_in_zed_activated (GSimpleAction *action, GVariant *parameter, gpointer user_data)
 {
     GList *files = (GList *)user_data;
-    GString *cmd = g_string_new("zed");
+    GString *cmd = g_string_new ("zed");
+    GError *error = NULL;
 
     for (GList *l = files; l != NULL; l = l->next) {
         NautilusFileInfo *file_info = NAUTILUS_FILE_INFO (l->data);
@@ -48,8 +55,10 @@ on_open_in_zed_activated (GSimpleAction *action, GVariant *parameter, gpointer u
     }
 
     /* Execute zed in background */
-    g_string_append (cmd, " &");
-    system (cmd->str);
+    if (!g_spawn_command_line_async (cmd->str, &error)) {
+        g_warning ("Failed to launch Zed: %s", error->message);
+        g_error_free (error);
+    }
     g_string_free (cmd, TRUE);
 }
 
@@ -78,7 +87,7 @@ zed_extension_get_file_items (NautilusMenuProvider *provider,
     
     /* Connect the activation signal */
     g_signal_connect_data (action, "activate", G_CALLBACK (on_open_in_zed_activated), 
-                           files_copy, (GClosureNotify)g_list_free_full, 0);
+                           files_copy, (GClosureNotify)free_file_list, 0);
 
     /* Bind the action to the menu item */
     nautilus_menu_item_set_action (item, G_ACTION (action));

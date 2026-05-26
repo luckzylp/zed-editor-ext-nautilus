@@ -63,7 +63,7 @@ on_open_in_zed_activated (GSimpleAction *action, GVariant *parameter, gpointer u
 }
 
 /**
- * Creates the menu item and binds it to a GAction.
+ * Creates the menu item and binds it to a callback.
  */
 static GList *
 zed_extension_get_file_items (NautilusMenuProvider *provider,
@@ -79,19 +79,12 @@ zed_extension_get_file_items (NautilusMenuProvider *provider,
                                                      "Open selected items in Zed editor",
                                                      "zed-editor");
 
-    /* Create the action that will be triggered */
-    GSimpleAction *action = g_simple_action_new ("open-in-zed", NULL);
-    
     /* Deep copy file list to pass to the callback */
     GList *files_copy = g_list_copy_deep (files, (GCopyFunc)g_object_ref, NULL);
-    
-    /* Connect the activation signal */
-    g_signal_connect_data (action, "activate", G_CALLBACK (on_open_in_zed_activated), 
-                           files_copy, (GClosureNotify)free_file_list, 0);
 
-    /* Bind the action to the menu item */
-    nautilus_menu_item_set_action (item, G_ACTION (action));
-    g_object_unref (action);
+    /* Connect the activation signal directly to the menu item */
+    g_signal_connect_data (item, "activate", G_CALLBACK (on_open_in_zed_activated),
+                           files_copy, (GClosureNotify)free_file_list, 0);
 
     return g_list_append (NULL, item);
 }
@@ -113,7 +106,21 @@ void
 nautilus_module_initialize (GTypeModule *module)
 {
     zed_extension_register_type (module);
-    nautilus_module_add_type (ZED_TYPE_EXTENSION);
+}
+
+/**
+ * Entry point for Nautilus to list the types provided by the module.
+ */
+void
+nautilus_module_list_types (const GType **types,
+                            int          *num_types)
+{
+    static GType extension_types[1];
+
+    extension_types[0] = ZED_TYPE_EXTENSION;
+
+    *types = extension_types;
+    *num_types = 1;
 }
 
 /**

@@ -8,7 +8,8 @@
  * Key Features:
  *   - Dynamically detects installed Zed editions (Stable and/or Preview)
  *   - Supports running both Zed Stable and Zed Preview simultaneously when both are installed
- *   - Uses GAppInfo for proper desktop application integration
+ *   - Uses GAppInfo for application discovery, launches via g_subprocess with --new flag
+ *     to always open a new workspace (instead of replacing the current project)
  *   - Follows Nautilus extension GObject-based type system with GTypeModule registration
  *
  * Build Requirements:
@@ -162,13 +163,13 @@ static GAppInfo *find_zed_by_version(ZedVersion target_version) {
 /**
  * Generic activation callback for Zed menu items.
  *
- * Called when the user clicks an "Open with Zed" menu item. Retrieves the bound
- * GAppInfo from the menu item's object data (set during menu construction in
- * zed_get_file_items()) and launches Zed with the selected files as arguments.
+ * Launches Zed with the selected files/folders as arguments, using the --new
+ * flag to force a new workspace. This prevents Zed from replacing the project
+ * in an already-open window.
  *
- * The GAppInfo is bound to the menu item via g_object_set_data_full() with this
- * callback as the destroy handler, ensuring proper reference management when the
- * menu item is destroyed.
+ * The Zed binary path is extracted from the GAppInfo (desktop file's Exec= line)
+ * and launched via g_subprocess_newv(). This bypasses g_app_info_launch()
+ * because that API does not allow injecting CLI flags like --new.
  *
  * @param item      The NautilusMenuItem that was activated
  * @param user_data The GList* of NautilusFileInfo* for selected files (owned by signal)
@@ -187,27 +188,70 @@ static void open_with_zed_generic(NautilusMenuItem *item, gpointer user_data) {
     return;
   }
 
-  /* Convert selected files to GFile objects for g_app_info_launch().
-   * Each NautilusFileInfo URI is converted to a new GFile instance.
-   * Memory ownership: URI string freed via g_free(), GFile via g_object_unref(). */
-  GList *launch = NULL;
+  /* Resolve the Zed binary path from the desktop file's Exec= line.
+   * g_app_info_get_executable() returns the first token of that line.
+   * If it is not an absolute path, search PATH to resolve it so that
+   * g_subprocess_newv() can find and execute it. */
+  const char *exe = g_app_info_get_executable(app);
+  if (!exe) {
+    g_warning("Zed executable not found in application info");
+    return;
+  }
+
+  gchar *exe_resolved = NULL;
+  if (!g_path_is_absolute(exe)) {
+    exe_resolved = g_find_program_in_path(exe);
+    if (!exe_resolved) {
+      g_warning("Zed executable '%s' not found in PATH", exe);
+      return;
+    }
+    exe = exe_resolved;
+  }
+
+  /* Build the argument vector: <zed> --new <path1> <path2> ...
+   *
+   * The --new flag forces Zed to create a new workspace when opening a
+   * project. Without it, Zed replaces the project in the currently active
+   * window — which is the bug we are fixing. Using g_subprocess_newv()
+   * instead of g_app_info_launch() allows us to inject this flag, which
+   * the desktop file's default Exec= line does not include. */
+  GPtrArray *args = g_ptr_array_new_with_free_func(g_free);
+  g_ptr_array_add(args, g_strdup(exe));
+  g_ptr_array_add(args, g_strdup("--new"));
+
   for (GList *l = selected; l; l = l->next) {
     NautilusFileInfo *f = NAUTILUS_FILE_INFO(l->data);
     char *uri = nautilus_file_info_get_uri(f);
     if (!uri)
       continue;
 
-    launch = g_list_append(launch, g_file_new_for_uri(uri));
+    /* Convert the Nautilus URI to a local filesystem path for the CLI.
+     * For non-local URIs (remote shares, etc.) the path may be NULL;
+     * in that case fall back to passing the URI directly. */
+    GFile *file = g_file_new_for_uri(uri);
+    char *path = g_file_get_path(file);
+    if (path) {
+      g_ptr_array_add(args, path);
+    } else {
+      g_ptr_array_add(args, g_strdup(uri));
+    }
+    g_object_unref(file);
     g_free(uri);
   }
+  g_ptr_array_add(args, NULL); /* NULL-terminate the argv array */
 
   GError *error = NULL;
-  if (!g_app_info_launch(app, launch, NULL, &error)) {
+  GSubprocess *proc = g_subprocess_newv(
+      (const gchar *const *)args->pdata, G_SUBPROCESS_FLAGS_NONE, &error);
+  if (!proc) {
     g_warning("Launch failed: %s", error->message);
     g_error_free(error);
+  } else {
+    g_object_unref(proc);
   }
 
-  g_list_free_full(launch, g_object_unref);
+  g_ptr_array_free(args, TRUE);
+  g_free(exe_resolved);
 }
 
 /**

@@ -3,3 +3,6 @@
 .claude
 compile_commands.json
 *.c.*
+*.so
+docs/superpowers/
+test_harness

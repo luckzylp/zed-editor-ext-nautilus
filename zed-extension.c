@@ -21,6 +21,8 @@
  *   Install to: ~/.local/share/nautilus-python/extensions/ or /usr/lib/nautilus/extensions-4/
  */
 
+#include <string.h>
+
 #include <gio/gio.h>
 #include <glib-object.h>
 #include <nautilus-extension.h>
@@ -101,12 +103,45 @@ typedef enum {
 } ZedVersion;
 
 /**
+ * Case-insensitive whole-word substring search on a lowercased haystack.
+ *
+ * Used instead of plain strstr() so that apps whose id or name merely
+ * contains "zed" as part of another word (e.g. "Customized Tool",
+ * "Organizer Pro") are not misidentified as Zed. Word boundaries are the
+ * string edges or any non-alphanumeric character (".", "-", "_", space),
+ * so ids like "dev.zed.Zed.desktop" and names like "Zed Preview" match.
+ *
+ * @param haystack  Lowercased string to search (may be NULL)
+ * @param needle    Lowercased word to find
+ * @return          TRUE if needle occurs as a whole word
+ */
+static gboolean contains_word(const char *haystack, const char *needle) {
+  if (!haystack)
+    return FALSE;
+
+  size_t needle_len = strlen(needle);
+  for (const char *p = haystack; (p = strstr(p, needle)) != NULL; p++) {
+    gboolean before_ok = (p == haystack) || !g_ascii_isalnum(p[-1]);
+    gboolean after_ok =
+        (p[needle_len] == '\0') || !g_ascii_isalnum(p[needle_len]);
+    if (before_ok && after_ok)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+/**
  * Finds an installed Zed application matching the specified version criteria.
  *
- * Searches the system's application database (via GAppInfo) for Zed installations.
- * Matching is performed by examining both the application ID and display name,
- * converted to lowercase for case-insensitive comparison. The presence of "preview"
- * in either string distinguishes Preview from Stable builds.
+ * Searches the system's application database (via GAppInfo) for Zed
+ * installations. Matching is performed by examining both the application ID
+ * and display name, converted to lowercase, using whole-word matching of
+ * "zed". The presence of "preview" in either string (also word-matched)
+ * distinguishes Preview from Stable builds.
+ *
+ * Note: g_app_info_get_all() only returns desktop entries whose Exec=
+ * executable actually exists, so a lingering desktop file after a manual
+ * uninstall is already filtered out by GLib.
  *
  * @param target_version  Bitmask specifying which version to search for
  *                        (ZED_VERSION_STABLE or ZED_VERSION_PREVIEW)
@@ -126,18 +161,20 @@ static GAppInfo *find_zed_by_version(ZedVersion target_version) {
     if (!id && !name)
       continue;
 
-    /* Convert to lowercase for case-insensitive substring matching.
+    /* Convert to lowercase for case-insensitive whole-word matching.
      * g_utf8_strdown creates a newly-allocated string; must be freed. */
     gchar *id_lower = id ? g_utf8_strdown(id, -1) : NULL;
     gchar *name_lower = name ? g_utf8_strdown(name, -1) : NULL;
 
-    /* Check if this application is "Zed" by checking ID or name for "zed" substring */
-    gboolean is_zed = (id_lower && g_strrstr(id_lower, "zed")) ||
-                      (name_lower && g_strrstr(name_lower, "zed"));
+    /* Check if this application is "Zed" by checking ID or name for the
+     * whole word "zed" */
+    gboolean is_zed = contains_word(id_lower, "zed") ||
+                      contains_word(name_lower, "zed");
 
-    /* Distinguish Preview variant by looking for "preview" in ID or name */
-    gboolean is_preview = (id_lower && g_strrstr(id_lower, "preview")) ||
-                          (name_lower && g_strrstr(name_lower, "preview"));
+    /* Distinguish Preview variant by looking for the word "preview" in
+     * ID or name */
+    gboolean is_preview = contains_word(id_lower, "preview") ||
+                          contains_word(name_lower, "preview");
 
     g_free(id_lower);
     g_free(name_lower);

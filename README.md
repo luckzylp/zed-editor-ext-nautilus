@@ -25,7 +25,11 @@ that plugs directly into Nautilus' extension system
 
 - **"Open with Zed" context-menu entry** for files and folders
 - **Automatic edition detection** — finds installed Zed builds through the
-  system application database (`GAppInfo`), no hard-coded paths
+  system application database (`GAppInfo`), no hard-coded paths; apps whose
+  id/name merely contains "zed" as part of another word (e.g. "Customized
+  Tool") are not matched, and entries whose executable is missing (e.g. a
+  desktop file lingering after a manual uninstall) are already filtered out
+  by GLib
 - **Dual-edition support** — when both Zed Stable and Zed Preview are
   installed, both entries appear so you can pick the edition per use
 - **Always a new workspace** — selections are opened with `zed --new`, so a
